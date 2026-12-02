@@ -253,5 +253,13 @@ pub(super) fn referenced_config_digests(state: &ClusterState) -> BTreeSet<String
                 .values()
                 .flat_map(|task| task.config_digests.iter().cloned()),
         )
+        .chain(
+            state
+                .stacks
+                .values()
+                .filter_map(super::deployment::last_healthy_snapshot)
+                .flat_map(|snapshot| snapshot.services.values())
+                .flat_map(|spec| spec.configs.iter().map(|config| config.digest.clone())),
+        )
         .collect()
 }

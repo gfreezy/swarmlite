@@ -945,6 +945,7 @@ x-swarmlite:
                     snapshot: Default::default(),
                 }),
                 deployment_history: BTreeMap::new(),
+                last_healthy_snapshot: None,
             },
         );
         state.services.insert(

@@ -551,6 +551,7 @@ x-swarmlite:
                 gateway: parsed.gateway,
                 deployment: None,
                 deployment_history: BTreeMap::new(),
+                last_healthy_snapshot: None,
             },
         );
         state.services.insert("demo.web".into(), service());
@@ -640,6 +641,7 @@ x-swarmlite:
                 gateway: parsed.gateway,
                 deployment: None,
                 deployment_history: BTreeMap::new(),
+                last_healthy_snapshot: None,
             },
         );
         assert!(replace_stack_route(&mut state, "demo"));
@@ -945,6 +947,7 @@ x-swarmlite:
                 gateway: parsed.gateway,
                 deployment: None,
                 deployment_history: BTreeMap::new(),
+                last_healthy_snapshot: None,
             },
         );
         state

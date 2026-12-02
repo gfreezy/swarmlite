@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy)]
 enum RevisionPolicy<'a> {
     DetectChanges,
+    Restore,
     Force(&'a str),
     Prepared(&'a str, &'a str),
     Preserve(&'a str),
@@ -20,6 +21,11 @@ impl RevisionPolicy<'_> {
     fn refreshes_images(self) -> bool {
         matches!(self, Self::DetectChanges)
     }
+}
+
+enum DeploymentInput {
+    Apply { stack: ParsedStack, replace: bool },
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,10 +105,12 @@ impl Controller {
         let _deployment = self.begin_stack_deployment(&service.stack)?;
         self.apply_guarded(
             &service.stack,
-            parsed,
+            DeploymentInput::Apply {
+                stack: parsed,
+                replace: false,
+            },
             RevisionPolicy::Prepared(&service.name, operation_id),
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -150,10 +158,12 @@ impl Controller {
         let _deployment = self.begin_stack_deployment(stack_name)?;
         self.apply_guarded(
             stack_name,
-            parsed,
+            DeploymentInput::Apply {
+                stack: parsed,
+                replace,
+            },
             RevisionPolicy::DetectChanges,
             registry_credentials,
-            replace,
         )
         .await
     }
@@ -187,10 +197,12 @@ impl Controller {
             .replicas = replicas;
         self.apply_guarded(
             &stack_name,
-            parsed,
+            DeploymentInput::Apply {
+                stack: parsed,
+                replace: false,
+            },
             RevisionPolicy::Preserve(&service.name),
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -217,10 +229,12 @@ impl Controller {
         };
         self.apply_guarded(
             &service.stack,
-            parsed,
+            DeploymentInput::Apply {
+                stack: parsed,
+                replace: false,
+            },
             RevisionPolicy::Force(&service.name),
             BTreeMap::new(),
-            false,
         )
         .await
     }
@@ -237,13 +251,30 @@ impl Controller {
         let _deployment = self.begin_stack_deployment(stack_name)?;
         self.apply_guarded(
             stack_name,
-            ParsedStack {
-                services: Default::default(),
-                gateway: Default::default(),
+            DeploymentInput::Apply {
+                stack: ParsedStack {
+                    services: Default::default(),
+                    gateway: Default::default(),
+                },
+                replace: false,
             },
             RevisionPolicy::DetectChanges,
             BTreeMap::new(),
-            false,
+        )
+        .await
+    }
+
+    pub(super) async fn cancel_stack_deployment(
+        &self,
+        stack_name: &str,
+    ) -> Result<StackDeploymentResponse, ControllerError> {
+        validate_stack_name(stack_name)?;
+        let _deployment = self.begin_stack_deployment(stack_name)?;
+        self.apply_guarded(
+            stack_name,
+            DeploymentInput::Cancel,
+            RevisionPolicy::Restore,
+            BTreeMap::new(),
         )
         .await
     }
@@ -251,11 +282,44 @@ impl Controller {
     async fn apply_guarded(
         &self,
         stack_name: &str,
-        parsed: ParsedStack,
+        input: DeploymentInput,
         revision_policy: RevisionPolicy<'_>,
         registry_credentials: BTreeMap<String, RegistryCredential>,
-        replace: bool,
     ) -> Result<StackDeploymentResponse, ControllerError> {
+        let mut inner = self.inner.lock().await;
+        let cancelling = matches!(&input, DeploymentInput::Cancel);
+        let (parsed, replace) = match input {
+            DeploymentInput::Apply { stack, replace } => (stack, replace),
+            DeploymentInput::Cancel => {
+                let stack = inner.state.stacks.get(stack_name).ok_or_else(|| {
+                    ControllerError::NotFound(format!("stack {stack_name:?} not found"))
+                })?;
+                let deployment = stack
+                    .deployment
+                    .as_ref()
+                    .filter(|deployment| deployment.status.is_active())
+                    .ok_or_else(|| {
+                        ControllerError::Conflict(format!(
+                            "stack {stack_name:?} has no active deployment to cancel"
+                        ))
+                    })?;
+                if is_cancellation_restoration(stack, deployment.generation) {
+                    return deployment_response(&inner, stack_name, Some(deployment.generation));
+                }
+                let baseline = last_healthy_snapshot(stack).ok_or_else(|| {
+                    ControllerError::Conflict(format!(
+                        "stack {stack_name:?} has no known recovery snapshot"
+                    ))
+                })?;
+                (
+                    ParsedStack {
+                        services: baseline.services.clone(),
+                        gateway: baseline.gateway.clone(),
+                    },
+                    true,
+                )
+            }
+        };
         let ParsedStack {
             services,
             gateway: stack_gateway,
@@ -264,7 +328,6 @@ impl Controller {
             services: services.clone(),
             gateway: stack_gateway.clone(),
         };
-        let mut inner = self.inner.lock().await;
         let owned_operation = match revision_policy {
             RevisionPolicy::Prepared(_, id) => Some(id),
             _ => None,
@@ -319,7 +382,12 @@ impl Controller {
         let previous = inner.state.clone();
         for id in conflicting {
             if let Some(op) = inner.state.service_operations.get_mut(&id) {
-                super::service_operations::fail(op, "superseded", unix_ms());
+                let reason = if cancelling {
+                    "deployment_cancelled"
+                } else {
+                    "superseded"
+                };
+                super::service_operations::fail(op, reason, unix_ms());
                 op.view.revision += 1;
             }
         }
@@ -479,7 +547,11 @@ impl Controller {
             .and_then(|stack| stack.deployment.clone())
         {
             if previous_deployment.status.is_active() {
-                previous_deployment.status = StackDeploymentStatus::Superseded;
+                previous_deployment.status = if cancelling {
+                    StackDeploymentStatus::Cancelled
+                } else {
+                    StackDeploymentStatus::Superseded
+                };
                 previous_deployment.finished_at_unix_ms = Some(started_at_unix_ms);
                 previous_deployment.superseded_by = Some(deployment_generation);
             }
@@ -491,6 +563,10 @@ impl Controller {
             };
             deployment_history.remove(&oldest);
         }
+        let baseline = match previous.stacks.get(stack_name) {
+            Some(stack) => last_healthy_snapshot(stack).cloned(),
+            None => Some(StackDeploymentSnapshot::default()),
+        };
         let progress_deadline_seconds = inner.cluster.deployment.progress_deadline_seconds;
         inner.state.stacks.insert(
             stack_name.to_owned(),
@@ -515,6 +591,7 @@ impl Controller {
                     snapshot,
                 }),
                 deployment_history,
+                last_healthy_snapshot: baseline,
             },
         );
         restore_unclaimed_service_revisions(&mut inner.state, &new_service_ids);
@@ -749,13 +826,15 @@ impl Controller {
         };
         self.apply_guarded(
             stack_name,
-            ParsedStack {
-                services: snapshot.services,
-                gateway: snapshot.gateway,
+            DeploymentInput::Apply {
+                stack: ParsedStack {
+                    services: snapshot.services,
+                    gateway: snapshot.gateway,
+                },
+                replace: true,
             },
             RevisionPolicy::DetectChanges,
             BTreeMap::new(),
-            true,
         )
         .await
     }
@@ -793,6 +872,34 @@ impl Controller {
             &unready_tcp,
         ))
     }
+}
+
+pub(super) fn is_cancellation_restoration(stack: &StackRecord, generation: u64) -> bool {
+    stack
+        .deployment_history
+        .values()
+        .next_back()
+        .is_some_and(|previous| {
+            previous.status == StackDeploymentStatus::Cancelled
+                && previous.superseded_by == Some(generation)
+        })
+}
+
+pub(super) fn last_healthy_snapshot(stack: &StackRecord) -> Option<&StackDeploymentSnapshot> {
+    stack
+        .deployment
+        .as_ref()
+        .filter(|deployment| deployment.status == StackDeploymentStatus::Healthy)
+        .map(|deployment| &deployment.snapshot)
+        .or(stack.last_healthy_snapshot.as_ref())
+        .or_else(|| {
+            stack
+                .deployment_history
+                .values()
+                .rev()
+                .find(|deployment| deployment.status == StackDeploymentStatus::Healthy)
+                .map(|deployment| &deployment.snapshot)
+        })
 }
 
 fn validate_apply_locked(
@@ -879,14 +986,18 @@ pub(super) fn refresh_stack_deployments(
                 .then_some(StackDeploymentStatus::Stalled)
         };
         if let Some(status) = next_status {
-            let deployment = state
+            let stack = state
                 .stacks
                 .get_mut(&stack_name)
-                .and_then(|stack| stack.deployment.as_mut())
+                .expect("stack was present above");
+            let deployment = stack
+                .deployment
+                .as_mut()
                 .expect("deployment was present above");
             deployment.status = status;
             if status.is_terminal() {
                 if status == StackDeploymentStatus::Healthy {
+                    stack.last_healthy_snapshot = Some(deployment.snapshot.clone());
                     resolve_deployment_condition(
                         deployment,
                         StackDeploymentConditionKind::ProgressDeadlineExceeded,

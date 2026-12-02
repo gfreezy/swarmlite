@@ -59,6 +59,10 @@ pub(super) fn router(controller: Arc<Controller>) -> Router {
             "/v1/stacks/{name}/deployment/retry",
             post(retry_stack_deployment),
         )
+        .route(
+            "/v1/stacks/{name}/deployment/cancel",
+            post(cancel_stack_deployment),
+        )
         .route("/v1/stacks/{name}/rollback", post(rollback_stack))
         .route("/v1/configs/check", post(check_config_blobs))
         .route("/v1/configs/{digest}", get(get_config_blob))
@@ -723,6 +727,15 @@ async fn retry_stack_deployment(
 ) -> Result<Json<StackDeploymentResponse>, ControllerError> {
     require_auth(&controller, &headers)?;
     controller.retry_stack_deployment(&name).await.map(Json)
+}
+
+async fn cancel_stack_deployment(
+    State(controller): State<Arc<Controller>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<StackDeploymentResponse>, ControllerError> {
+    require_auth(&controller, &headers)?;
+    controller.cancel_stack_deployment(&name).await.map(Json)
 }
 
 async fn rollback_stack(

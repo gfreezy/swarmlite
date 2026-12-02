@@ -1088,6 +1088,7 @@ mod tests {
                 },
                 deployment: None,
                 deployment_history: BTreeMap::new(),
+                last_healthy_snapshot: None,
             },
         );
     }

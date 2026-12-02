@@ -1061,6 +1061,7 @@ fn one_service_image_result_does_not_wait_for_other_services() {
                 snapshot: Default::default(),
             }),
             deployment_history: BTreeMap::new(),
+            last_healthy_snapshot: None,
         },
     );
 
@@ -1121,6 +1122,7 @@ fn progress_deadline_stalls_without_finishing_and_progress_resumes_it() {
                 snapshot: Default::default(),
             }),
             deployment_history: BTreeMap::new(),
+            last_healthy_snapshot: None,
         },
     );
 
@@ -2017,6 +2019,113 @@ async fn rollback_restores_the_latest_healthy_snapshot_as_a_new_generation() {
 }
 
 #[tokio::test]
+async fn cancel_first_deployment_via_api_applies_an_empty_stack() {
+    let (controller, repository, _directory) = test_controller("deployment-cancel-first").await;
+    register_live_node(&controller).await;
+    let first = controller.apply("demo", parsed_test_stack()).await.unwrap();
+    let controller = Arc::new(controller);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = api::router(controller.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let request = || client.post(format!("http://{address}/v1/stacks/demo/deployment/cancel"));
+
+    let denied = request().send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let restore: StackDeploymentResponse = request()
+        .bearer_auth("0123456789abcdef")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    server.abort();
+
+    assert!(restore.generation > first.generation);
+    let saved = repository.load().await.unwrap();
+    let stack = &saved.state.stacks["demo"];
+    assert!(stack.services.is_empty());
+    assert!(!stack.gateway.has_routes());
+    assert!(saved.state.services.values().all(|service| service.deleted));
+    assert!(
+        saved
+            .state
+            .tasks
+            .values()
+            .all(|task| task.desired == DesiredTaskState::Stopped)
+    );
+    let original = &stack.deployment_history[&first.generation];
+    assert_eq!(original.status, StackDeploymentStatus::Cancelled);
+    assert_eq!(original.superseded_by, Some(restore.generation));
+    assert!(original.finished_at_unix_ms.is_some());
+}
+
+#[tokio::test]
+async fn cancel_uses_persisted_health_baseline_after_history_pruning() {
+    let (controller, repository, _directory) = test_controller("deployment-cancel-baseline").await;
+    register_live_node(&controller).await;
+    let first = controller.apply("demo", parsed_test_stack()).await.unwrap();
+    {
+        let mut inner = controller.inner.lock().await;
+        let deployment = inner
+            .state
+            .stacks
+            .get_mut("demo")
+            .unwrap()
+            .deployment
+            .as_mut()
+            .unwrap();
+        deployment.status = StackDeploymentStatus::Healthy;
+        deployment.finished_at_unix_ms = Some(unix_ms());
+    }
+
+    assert!(matches!(
+        controller.cancel_stack_deployment("demo").await,
+        Err(ControllerError::Conflict(_))
+    ));
+
+    let mut running = first.generation;
+    for index in 0..22 {
+        let mut replacement = parsed_test_stack();
+        replacement.services.get_mut("web").unwrap().image = format!("nginx:replacement-{index}");
+        running = controller
+            .apply_with_registry_credentials_mode("demo", replacement, BTreeMap::new(), true)
+            .await
+            .unwrap()
+            .generation;
+    }
+    let config = controller.config.clone();
+    drop(controller);
+    let controller = Controller::new(config, "0123456789abcdef".into(), repository.clone())
+        .await
+        .unwrap();
+    let loaded = repository.load().await.unwrap();
+    assert!(
+        !loaded.state.stacks["demo"]
+            .deployment_history
+            .contains_key(&first.generation)
+    );
+    let restore = controller.cancel_stack_deployment("demo").await.unwrap();
+    let replay = controller.cancel_stack_deployment("demo").await.unwrap();
+    assert_eq!(restore.generation, replay.generation);
+    assert!(restore.generation > running);
+    let saved = repository.load().await.unwrap();
+    let stack = &saved.state.stacks["demo"];
+    assert_eq!(
+        stack.deployment_history[&running].status,
+        StackDeploymentStatus::Cancelled
+    );
+    assert_eq!(
+        stack.deployment.as_ref().unwrap().snapshot.services["web"].image,
+        "nginx:1.29-alpine"
+    );
+}
+
+#[tokio::test]
 async fn failed_container_inventory_does_not_fail_stack_removal() {
     let (controller, _, _directory) = test_controller("removal-inventory-race-test").await;
     register_live_node(&controller).await;
@@ -2203,6 +2312,7 @@ x-swarmlite:
             gateway: gateway.clone(),
             deployment: None,
             deployment_history: BTreeMap::new(),
+            last_healthy_snapshot: None,
         },
     );
     let error = validate_gateway_hostname_ownership(&state, "second", &gateway).unwrap_err();
@@ -2229,6 +2339,7 @@ fn tcp_ports_reserve_both_published_and_pending_stack_routes() {
             gateway: tcp_gateway(8099),
             deployment: None,
             deployment_history: BTreeMap::new(),
+            last_healthy_snapshot: None,
         },
     );
     state.gateway_routes.insert(
@@ -2275,6 +2386,7 @@ async fn tcp_gateway_validates_http_ports_and_reports_readiness_separately() {
             gateway: parsed.gateway,
             deployment: None,
             deployment_history: BTreeMap::new(),
+            last_healthy_snapshot: None,
         },
     );
     assert!(!super::gateway_control::tcp_stack_ready(&inner, "demo"));

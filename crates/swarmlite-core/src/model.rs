@@ -777,6 +777,9 @@ pub struct StackRecord {
     pub deployment: Option<StackDeploymentRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deployment_history: BTreeMap<u64, StackDeploymentRecord>,
+    // An empty snapshot represents a Stack known to have no prior workloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_healthy_snapshot: Option<StackDeploymentSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1081,11 +1084,15 @@ pub enum StackDeploymentStatus {
     Healthy,
     Failed,
     Superseded,
+    Cancelled,
 }
 
 impl StackDeploymentStatus {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Healthy | Self::Failed | Self::Superseded)
+        matches!(
+            self,
+            Self::Healthy | Self::Failed | Self::Superseded | Self::Cancelled
+        )
     }
 
     pub fn is_active(self) -> bool {

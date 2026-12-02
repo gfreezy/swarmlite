@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, error, info, warn};
 
@@ -781,10 +781,9 @@ async fn reconciliation_loop<R: ContainerRuntime>(
                 tokio::select! {
                     prepared = &mut preparation => {
                         if let Some(prepared) = prepared {
-                            // Runtime mutations are not cancellation-safe once a request has
-                            // reached Docker. Finish the commit before consuming a newer watch
-                            // value; the following pass will converge from a fresh inventory.
-                            commit_reconcile_response(&context, &response, prepared).await;
+                            // The commit can interrupt image preparation. A container mutation
+                            // already sent to the runtime finishes before the next inventory.
+                            commit_reconcile_response(&context, &response, prepared, &assignments).await;
                         }
                         None
                     }
@@ -912,7 +911,11 @@ async fn commit_reconcile_response<R: ContainerRuntime>(
     context: &ReconcileContext<'_, R>,
     response: &HeartbeatResponse,
     prepared: PreparedReconcile,
+    assignments: &watch::Receiver<Option<HeartbeatResponse>>,
 ) {
+    if assignments.has_changed().unwrap_or(true) {
+        return;
+    }
     let reports = reconcile_containers_with_progress(
         context.runtime,
         &prepared.existing,
@@ -920,6 +923,7 @@ async fn commit_reconcile_response<R: ContainerRuntime>(
         Some(context.progress),
         &prepared.config_errors,
         context.template_node,
+        Some(assignments),
     )
     .await;
     publish_reconcile_results(
@@ -1277,6 +1281,7 @@ async fn reconcile_containers<R: ContainerRuntime>(
         None,
         &HashMap::new(),
         &template_node,
+        None,
     )
     .await
 }
@@ -1288,6 +1293,7 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
     progress: Option<&ReconcileProgressPublisher>,
     config_errors: &HashMap<String, String>,
     template_node: &TemplateNode,
+    updates: Option<&watch::Receiver<Option<HeartbeatResponse>>>,
 ) -> Vec<TaskReconcileReport> {
     let mut reports = Vec::new();
     let removals = response.remove_tasks.iter().map(|removal| async {
@@ -1330,6 +1336,9 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
     reports.extend(futures_util::future::join_all(removals).await);
 
     for unexpanded_assignment in &response.assignments {
+        if updates.is_some_and(|updates| updates.has_changed().unwrap_or(true)) {
+            break;
+        }
         if let Some(restart) = &unexpanded_assignment.restart {
             if restart.execute {
                 let result = runtime.restart_task(unexpanded_assignment).await;
@@ -1388,7 +1397,7 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
         let assignment = &assignment;
         if let Some(job) = &assignment.job {
             let result = if existing.contains_key(&assignment.id) {
-                Ok(()) // Existing one-shot containers are evidence, never restart candidates.
+                Some(Ok(())) // Existing one-shot containers are evidence, never restart candidates.
             } else {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1397,11 +1406,12 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
                 let budget = job.start_deadline_unix_ms.saturating_sub(now).max(0) as u64;
                 tokio::time::timeout(
                     Duration::from_millis(budget),
-                    runtime.create_task(assignment, &reporter),
+                    prepare_and_create_task(runtime, assignment, None, &reporter, updates),
                 )
                 .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("job start window expired")))
+                .unwrap_or_else(|_| Some(Err(anyhow::anyhow!("job start window expired"))))
             };
+            let Some(result) = result else { break };
             reports.push(reconcile_report(
                 &assignment.id,
                 assignment.deployment_generation,
@@ -1412,10 +1422,13 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
         }
         let (phase, result) = match existing.get(&assignment.id) {
             Some(container) if container.revision != Some(assignment.revision) => {
-                let result = async {
-                    runtime.remove_task(container, &reporter).await?;
-                    runtime.create_task(assignment, &reporter).await
-                }
+                let result = prepare_and_create_task(
+                    runtime,
+                    assignment,
+                    Some(container),
+                    &reporter,
+                    updates,
+                )
                 .await;
                 (TaskReconcilePhase::Replace, result)
             }
@@ -1425,33 +1438,40 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
                         if crate::runtime::is_host_port_conflict(&error)
                             && assignment_uses_only_dynamic_ports(assignment) =>
                     {
-                        async {
-                            runtime.remove_task(container, &reporter).await?;
-                            runtime.create_task(assignment, &reporter).await
-                        }
+                        prepare_and_create_task(
+                            runtime,
+                            assignment,
+                            Some(container),
+                            &reporter,
+                            updates,
+                        )
                         .await
                     }
-                    result => result,
+                    result => Some(result),
                 };
                 (TaskReconcilePhase::Start, result)
             }
             Some(container) if container.observed == ObservedTaskState::Failed => {
-                let result = async {
-                    runtime.remove_task(container, &reporter).await?;
-                    runtime.create_task(assignment, &reporter).await
-                }
+                let result = prepare_and_create_task(
+                    runtime,
+                    assignment,
+                    Some(container),
+                    &reporter,
+                    updates,
+                )
                 .await;
                 (TaskReconcilePhase::Replace, result)
             }
             Some(_) => {
                 reporter.report(TaskReconcilePhase::Verify);
-                (TaskReconcilePhase::Verify, Ok(()))
+                (TaskReconcilePhase::Verify, Some(Ok(())))
             }
             None => (
                 TaskReconcilePhase::Create,
-                runtime.create_task(assignment, &reporter).await,
+                prepare_and_create_task(runtime, assignment, None, &reporter, updates).await,
             ),
         };
+        let Some(result) = result else { break };
         if result.is_ok() {
             reporter.report(TaskReconcilePhase::Verify);
         }
@@ -1470,6 +1490,68 @@ async fn reconcile_containers_with_progress<R: ContainerRuntime>(
         ));
     }
     reports
+}
+
+fn task_assignment_is_current(
+    update: Option<&HeartbeatResponse>,
+    assignment: &TaskAssignment,
+) -> bool {
+    update.is_some_and(|response| {
+        response.assignments.iter().any(|current| {
+            current.id == assignment.id
+                && current.deployment_generation == assignment.deployment_generation
+                && current.deployment_retry_revision == assignment.deployment_retry_revision
+                && current.revision == assignment.revision
+                && current.desired == assignment.desired
+                && current.spec_hash == assignment.spec_hash
+                && current.prepared_image_id == assignment.prepared_image_id
+                && current.ports == assignment.ports
+                && current.restart == assignment.restart
+                && current.job == assignment.job
+        })
+    })
+}
+
+async fn prepare_and_create_task<R: ContainerRuntime>(
+    runtime: &R,
+    assignment: &TaskAssignment,
+    replacing: Option<&ManagedContainer>,
+    progress: &RuntimeTaskProgress,
+    updates: Option<&watch::Receiver<Option<HeartbeatResponse>>>,
+) -> Option<Result<()>> {
+    let prepare = runtime.prepare_task_image(assignment, progress);
+    let image = if let Some(updates) = updates {
+        let mut updates = updates.clone();
+        tokio::select! {
+            biased;
+            _ = updates.wait_for(|response| !task_assignment_is_current(response.as_ref(), assignment)) => {
+                return None;
+            }
+            image = prepare => image,
+        }
+    } else {
+        prepare.await
+    };
+
+    let image = match image {
+        Ok(image) => image,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Some(container) = replacing
+        && let Err(error) = runtime.remove_task(container, progress).await
+    {
+        return Some(Err(error));
+    }
+    if updates
+        .is_some_and(|updates| !task_assignment_is_current(updates.borrow().as_ref(), assignment))
+    {
+        return None;
+    }
+    Some(
+        runtime
+            .create_task_with_image(assignment, image, progress)
+            .await,
+    )
 }
 
 async fn prepare_assignment_configs(
@@ -1655,6 +1737,7 @@ mod tests {
         created: Arc<Mutex<Vec<String>>>,
         removed: Arc<Mutex<Vec<String>>>,
         started: Arc<Mutex<Vec<String>>>,
+        blocked_pull: Option<(String, mpsc::UnboundedSender<()>)>,
         create_started: Option<mpsc::UnboundedSender<String>>,
         create_permits: Option<Arc<tokio::sync::Semaphore>>,
         log_output: Arc<Mutex<Vec<u8>>>,
@@ -1669,6 +1752,8 @@ mod tests {
     }
 
     impl ContainerRuntime for FakeRuntime {
+        type PreparedTaskImage = ();
+
         fn kind(&self) -> RuntimeKind {
             RuntimeKind::Docker
         }
@@ -1721,15 +1806,30 @@ mod tests {
                 .unwrap_or_else(|| "sha256:resolved".into()))
         }
 
-        async fn create_task(
+        async fn prepare_task_image(
             &self,
-            assignment: &crate::model::TaskAssignment,
+            assignment: &TaskAssignment,
             progress: &RuntimeTaskProgress,
         ) -> Result<()> {
             progress.report(TaskReconcilePhase::Pull);
+            if let Some((task_id, started)) = &self.blocked_pull
+                && &assignment.id == task_id
+            {
+                let _ = started.send(());
+                std::future::pending::<()>().await;
+            }
             if self.fail_create {
                 bail!("image pull denied");
             }
+            Ok(())
+        }
+
+        async fn create_task_with_image(
+            &self,
+            assignment: &TaskAssignment,
+            _image: (),
+            progress: &RuntimeTaskProgress,
+        ) -> Result<()> {
             progress.report(TaskReconcilePhase::Create);
             if let Some(started) = &self.create_started {
                 let _ = started.send(assignment.id.clone());
@@ -2084,6 +2184,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconciliation_cancels_a_hanging_pull_when_its_assignment_is_removed() {
+        let (pull_started, mut pulls) = mpsc::unbounded_channel();
+        let (create_started, mut creates) = mpsc::unbounded_channel();
+        let runtime = FakeRuntime {
+            blocked_pull: Some(("task-a".into(), pull_started)),
+            create_started: Some(create_started),
+            ..FakeRuntime::default()
+        };
+        let observed = runtime.clone();
+        let (assignments_tx, assignments_rx) = watch::channel(None);
+        let (events, _events_rx) = mpsc::unbounded_channel();
+        let state = ReconciliationState {
+            task_results: Arc::new(Mutex::new(BTreeMap::new())),
+            task_progress: Arc::new(Mutex::new(BTreeMap::new())),
+            image_results: Arc::new(Mutex::new(BTreeMap::new())),
+            image_progress: Arc::new(Mutex::new(BTreeMap::new())),
+            events,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let worker = tokio::spawn(reconciliation_loop(
+            Arc::new(runtime),
+            ControllerClient::new("http://127.0.0.1:1", "test-token"),
+            ConfigCache::new(directory.path().join("configs")),
+            assignments_rx,
+            "cluster-test".into(),
+            test_template_node(),
+            state,
+        ));
+        let original = task_test_response("task-a");
+        assignments_tx.send_replace(Some(original.clone()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), pulls.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
+
+        let mut unrelated_update = original;
+        unrelated_update
+            .assignments
+            .push(task_test_response("task-c").assignments.remove(0));
+        assignments_tx.send_replace(Some(unrelated_update));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), pulls.recv())
+                .await
+                .is_err()
+        );
+
+        assignments_tx.send_replace(Some(task_test_response("task-b")));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), creates.recv())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("task-b")
+        );
+        drop(assignments_tx);
+        tokio::time::timeout(Duration::from_secs(1), worker)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*observed.created.lock().unwrap(), &["task-b"]);
+        assert!(observed.removed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn reconciliation_finishes_an_inflight_mutation_before_using_a_new_assignment() {
         let (started_tx, mut started_rx) = mpsc::unbounded_channel();
         let permits = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2434,6 +2600,7 @@ mod tests {
             None,
             &config_errors,
             &test_template_node(),
+            None,
         )
         .await;
 

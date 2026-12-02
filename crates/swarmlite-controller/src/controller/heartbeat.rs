@@ -540,7 +540,7 @@ impl Controller {
                             .as_ref()
                             .map_or(&service.spec, |job| job.spec.as_ref()),
                     ),
-                    image_resolved: image_was_resolved_on_node(&inner.state, service, task),
+                    image_resolved: can_use_cached_image(&inner.state, service, task),
                 })
             })
             .collect();
@@ -729,16 +729,24 @@ fn image_assignments_for_node(
         .collect()
 }
 
-fn image_was_resolved_on_node(
-    state: &ClusterState,
-    service: &ServiceRecord,
-    task: &TaskRecord,
-) -> bool {
-    state
-        .stacks
-        .get(&service.stack)
-        .and_then(|stack| stack.deployment.as_ref())
-        .and_then(|deployment| deployment.image_resolutions.get(&service.id))
+fn can_use_cached_image(state: &ClusterState, service: &ServiceRecord, task: &TaskRecord) -> bool {
+    let Some(stack) = state.stacks.get(&service.stack) else {
+        return false;
+    };
+    let Some(deployment) = &stack.deployment else {
+        return false;
+    };
+    // Restore from local storage when possible, even for services that normally refresh tags.
+    if task.job.is_none()
+        && service.spec.pull_policy != swarmlite_stack::PullPolicy::Never
+        && deployment.status.is_active()
+        && super::deployment::is_cancellation_restoration(stack, deployment.generation)
+    {
+        return true;
+    }
+    deployment
+        .image_resolutions
+        .get(&service.id)
         .is_some_and(|resolution| {
             resolution.status == ImageResolutionStatus::Changed
                 && resolution.image == service.spec.image

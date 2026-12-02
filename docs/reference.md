@@ -36,8 +36,8 @@ job run|history|cancel
 deploy               deploy or update a Stack
 deployment status [STACK]
 deployment history [STACK]
-deployment attach|retry|rollback STACK
-                     inspect, follow, or recover Stack deployments
+deployment attach|retry|cancel|rollback STACK
+                     follow or recover Stack deployments
 ls [STACK] [--json]  list Service and Job definitions
 ps [TARGET]          list tasks, optionally for one Stack, Service, or Job
 inspect TARGET       inspect a Service or Job definition and its tasks

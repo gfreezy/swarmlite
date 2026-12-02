@@ -215,14 +215,28 @@ swarmlite deployment status production --generation 42
 swarmlite deployment attach production
 swarmlite deployment history production
 swarmlite deployment retry production
+swarmlite deployment cancel production
 swarmlite deployment rollback production
 swarmlite deployment rollback production --to-generation 40
 swarmlite deploy --replace
 ```
 
 Only one generation of a Stack may be active. A normal deploy returns `409 Conflict` while that
-Stack is `reconciling`, `stalled`, or `blocked`. Attach to it, repair the dependency and retry it,
-or deliberately supersede it with `--replace`. Different Stacks reconcile independently.
+Stack is `reconciling`, `stalled`, or `blocked`. You can follow the deployment, fix the issue and
+retry, cancel, or supersede it with `--replace`. Different Stacks reconcile independently.
+
+`deployment cancel STACK` cancels the current active deployment. If cancellation has already
+started a restoration, repeating the command follows that restoration while it is active.
+Cancellation submits a new generation using
+the last healthy Service, Job, and Gateway configuration. For a Stack with a known empty baseline,
+including its first deployment, the new generation removes its workloads and routes. An older Stack
+without a known baseline returns a conflict. Restoration uses the saved image reference and prefers
+a local copy when available. Digest references preserve image identity when tags move.
+
+The CLI follows the restoration by default. Use `--detach` to return when the Controller accepts
+it. On updated Agents, changed assignments interrupt obsolete image pulls and their remaining
+retries. The Agent interrupts the pull request when it receives the updated assignment. Docker or
+Podman controls when its upstream registry request ends.
 
 A deployment becomes:
 
@@ -233,7 +247,8 @@ A deployment becomes:
 - `blocked` when operator action is required, such as fixing registry authentication or a port
   conflict;
 - `failed` after a non-recoverable attempt error;
-- `superseded` when another generation intentionally replaces it.
+- `superseded` when another generation intentionally replaces it;
+- `cancelled` when an operator cancels it. Its history entry points to the restoration generation.
 
 The default progress deadline is 300 seconds of inactivity, not a maximum total deployment time.
 `service restart` always increments the Service revision and performs its configured rolling replacement.

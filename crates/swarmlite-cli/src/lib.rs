@@ -219,7 +219,7 @@ enum Command {
         #[command(flatten)]
         options: cluster_cli::DeployArgs,
     },
-    /// Inspect, attach to, retry, or roll back Stack deployments.
+    /// Inspect, attach to, retry, cancel, or roll back Stack deployments.
     Deployment {
         #[command(subcommand)]
         action: DeploymentCommand,
@@ -423,6 +423,16 @@ enum DeploymentCommand {
     },
     /// Retry the current stalled, blocked, or failed generation.
     Retry {
+        stack: String,
+        #[arg(short = 'd', long)]
+        detach: bool,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        connection: ConnectionArgs,
+    },
+    /// Cancel the current active deployment and restore the last healthy configuration.
+    Cancel {
         stack: String,
         #[arg(short = 'd', long)]
         detach: bool,
@@ -1976,6 +1986,7 @@ async fn run_deployment_command(data_dir: &Path, action: DeploymentCommand) -> R
         | DeploymentCommand::History { connection, .. }
         | DeploymentCommand::Attach { connection, .. }
         | DeploymentCommand::Retry { connection, .. }
+        | DeploymentCommand::Cancel { connection, .. }
         | DeploymentCommand::Rollback { connection, .. } => connection,
     };
     let client = connection::resolve(
@@ -2065,6 +2076,24 @@ async fn run_deployment_command(data_dir: &Path, action: DeploymentCommand) -> R
                 finish_deployment(&client, deployment, detach, DeploymentOperation::Retry).await?;
             print_deployment(&deployment, json)?;
         }
+        DeploymentCommand::Cancel {
+            stack,
+            detach,
+            json,
+            ..
+        } => {
+            let restoration: StackDeploymentResponse = client
+                .send_json::<_, ()>(
+                    reqwest::Method::POST,
+                    &format!("/v1/stacks/{}/deployment/cancel", encode_stack(&stack)),
+                    None,
+                )
+                .await?;
+            let restoration =
+                finish_deployment(&client, restoration, detach, DeploymentOperation::Cancel)
+                    .await?;
+            print_deployment(&restoration, json)?;
+        }
         DeploymentCommand::Rollback {
             stack,
             generation,
@@ -2152,7 +2181,13 @@ fn format_deployment_history(
         for deployment in &deployments.history {
             let status = deployment.superseded_by.map_or_else(
                 || format!("{:?}", deployment.status),
-                |generation| format!("{:?} by {generation}", deployment.status),
+                |generation| {
+                    if deployment.status == StackDeploymentStatus::Cancelled {
+                        format!("Cancelled (restoration {generation})")
+                    } else {
+                        format!("{:?} by {generation}", deployment.status)
+                    }
+                },
             );
             rows.push(deployment_history_row(
                 &deployments.stack,
@@ -2287,14 +2322,12 @@ fn print_deployment(deployment: &StackDeploymentResponse, json: bool) -> Result<
             deployment.retry_revision
         );
         if let Some(generation) = deployment.superseded_by {
-            println!(
-                "{}",
-                ansi(
-                    color,
-                    "33",
-                    format!("superseded by generation {generation}")
-                )
-            );
+            let detail = if deployment.status == StackDeploymentStatus::Cancelled {
+                format!("restoration generation {generation}")
+            } else {
+                format!("superseded by generation {generation}")
+            };
+            println!("{}", ansi(color, "33", detail));
         }
         for condition in deployment
             .conditions
@@ -2343,6 +2376,7 @@ async fn finish_deployment(
 enum DeploymentOperation {
     Deploy,
     Retry,
+    Cancel,
     Rollback,
     Scale,
     Remove,
@@ -2353,6 +2387,7 @@ impl DeploymentOperation {
         match self {
             Self::Deploy => "deploy",
             Self::Retry => "retry",
+            Self::Cancel => "cancel",
             Self::Rollback => "rollback",
             Self::Scale => "scale",
             Self::Remove => "remove",
@@ -2523,12 +2558,13 @@ fn deployment_terminal_progress_summary(
         StackDeploymentStatus::Healthy => ("✓", "32"),
         StackDeploymentStatus::Stalled | StackDeploymentStatus::Blocked => ("!", "33"),
         StackDeploymentStatus::Failed => ("✗", "31"),
-        StackDeploymentStatus::Superseded => ("↷", "2"),
+        StackDeploymentStatus::Superseded | StackDeploymentStatus::Cancelled => ("↷", "2"),
     };
     let action = match deployment.status {
         StackDeploymentStatus::Reconciling => match operation {
             DeploymentOperation::Deploy => "deploying",
             DeploymentOperation::Retry => "retrying",
+            DeploymentOperation::Cancel => "restoring after cancel",
             DeploymentOperation::Rollback => "rolling back",
             DeploymentOperation::Scale => "scaling",
             DeploymentOperation::Remove => "removing",
@@ -2536,6 +2572,7 @@ fn deployment_terminal_progress_summary(
         StackDeploymentStatus::Healthy => match operation {
             DeploymentOperation::Deploy => "deploy complete",
             DeploymentOperation::Retry => "retry complete",
+            DeploymentOperation::Cancel => "cancel complete",
             DeploymentOperation::Rollback => "rollback complete",
             DeploymentOperation::Scale => "scale complete",
             DeploymentOperation::Remove => "remove complete",
@@ -2544,6 +2581,7 @@ fn deployment_terminal_progress_summary(
         StackDeploymentStatus::Stalled => "stalled",
         StackDeploymentStatus::Blocked => "blocked",
         StackDeploymentStatus::Superseded => "superseded",
+        StackDeploymentStatus::Cancelled => "cancelled",
     };
     let mut parts = vec![format!(
         "{} {}",
@@ -2990,6 +3028,7 @@ fn deployment_progress_summary(
         StackDeploymentStatus::Stalled => "stalled",
         StackDeploymentStatus::Blocked => "blocked",
         StackDeploymentStatus::Superseded => "superseded",
+        StackDeploymentStatus::Cancelled => "cancelled",
     };
     let phases = deployment
         .task_phases
@@ -3038,6 +3077,7 @@ fn deployment_progress_summary(
             StackDeploymentStatus::Stalled => "stalled",
             StackDeploymentStatus::Blocked => "blocked",
             StackDeploymentStatus::Superseded => "superseded",
+            StackDeploymentStatus::Cancelled => "cancelled",
         };
         return format!(
             "{}: remove generation {} {}: {} task(s) remaining{}{}{} ({elapsed})",
@@ -3133,8 +3173,21 @@ fn ensure_deployment_succeeded(deployment: &StackDeploymentResponse) -> Result<(
             | StackDeploymentStatus::Stalled
             | StackDeploymentStatus::Blocked
             | StackDeploymentStatus::Superseded
+            | StackDeploymentStatus::Cancelled
     ) {
         return Ok(());
+    }
+    if deployment.status == StackDeploymentStatus::Cancelled {
+        let restoration = deployment
+            .superseded_by
+            .map_or_else(String::new, |generation| {
+                format!(" (restoration generation {generation})")
+            });
+        bail!(
+            "stack {:?} deployment {} was cancelled{restoration}",
+            deployment.stack,
+            deployment.generation
+        );
     }
     let mut details = deployment
         .errors
@@ -4017,6 +4070,7 @@ fn format_deployment_summary(response: &StatusResponse) -> String {
         (StackDeploymentStatus::Stalled, "stalled"),
         (StackDeploymentStatus::Blocked, "blocked"),
         (StackDeploymentStatus::Superseded, "superseded"),
+        (StackDeploymentStatus::Cancelled, "cancelled"),
     ];
     let details = states
         .iter()
@@ -4071,7 +4125,7 @@ fn deployment_status_color(status: StackDeploymentStatus) -> &'static str {
         StackDeploymentStatus::Healthy => "32",
         StackDeploymentStatus::Reconciling | StackDeploymentStatus::Stalled => "33",
         StackDeploymentStatus::Failed | StackDeploymentStatus::Blocked => "31",
-        StackDeploymentStatus::Superseded => "2",
+        StackDeploymentStatus::Superseded | StackDeploymentStatus::Cancelled => "2",
     }
 }
 
@@ -4243,7 +4297,19 @@ mod tests {
             )
         })
         .sum::<usize>();
-        assert_eq!(grouped_actions, 25);
+        assert_eq!(grouped_actions, 26);
+        assert!(Cli::try_parse_from(["swarmlite", "deployment", "cancel", "demo"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "swarmlite",
+                "deployment",
+                "cancel",
+                "demo",
+                "--generation",
+                "42"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

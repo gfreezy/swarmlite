@@ -293,6 +293,8 @@ impl Default for RuntimeImageProgress {
 }
 
 pub trait ContainerRuntime: Send + Sync + 'static {
+    type PreparedTaskImage: Send;
+
     fn restart_task(
         &self,
         _assignment: &TaskAssignment,
@@ -322,11 +324,30 @@ pub trait ContainerRuntime: Send + Sync + 'static {
         progress: &RuntimeImageProgress,
     ) -> impl Future<Output = Result<String>> + Send;
 
+    fn prepare_task_image(
+        &self,
+        assignment: &TaskAssignment,
+        progress: &RuntimeTaskProgress,
+    ) -> impl Future<Output = Result<Self::PreparedTaskImage>> + Send;
+
+    fn create_task_with_image(
+        &self,
+        assignment: &TaskAssignment,
+        image: Self::PreparedTaskImage,
+        progress: &RuntimeTaskProgress,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     fn create_task(
         &self,
         assignment: &TaskAssignment,
         progress: &RuntimeTaskProgress,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            let image = self.prepare_task_image(assignment, progress).await?;
+            self.create_task_with_image(assignment, image, progress)
+                .await
+        }
+    }
 
     fn start_task(
         &self,
@@ -2361,7 +2382,15 @@ fn is_gateway_system_container(labels: &HashMap<String, String>) -> bool {
         && labels.get(COMPONENT_LABEL).map(String::as_str) == Some(GATEWAY_COMPONENT)
 }
 
+pub struct PreparedTaskImage {
+    reference: String,
+    // Keep image pruning out until the container has claimed the prepared image.
+    _image_operation: tokio::sync::OwnedMutexGuard<()>,
+}
+
 impl ContainerRuntime for DockerCompatibleRuntime {
+    type PreparedTaskImage = PreparedTaskImage;
+
     fn kind(&self) -> RuntimeKind {
         self.kind
     }
@@ -2709,19 +2738,13 @@ impl ContainerRuntime for DockerCompatibleRuntime {
         Ok(image_id)
     }
 
-    async fn create_task(
+    async fn prepare_task_image(
         &self,
         assignment: &TaskAssignment,
         progress: &RuntimeTaskProgress,
-    ) -> Result<()> {
+    ) -> Result<PreparedTaskImage> {
         self.check_job_authorization(assignment, false)?;
-        let _image_operation = self.image_operations.lock().await;
-        info!(
-            task_id = %assignment.id,
-            image = %assignment.spec.image,
-            runtime = %self.kind,
-            "creating task container"
-        );
+        let image_operation = self.image_operations.clone().lock_owned().await;
         let container_image = if let Some(image_id) = &assignment.prepared_image_id {
             progress.report(TaskReconcilePhase::Inspect);
             let actual = self
@@ -2752,6 +2775,28 @@ impl ContainerRuntime for DockerCompatibleRuntime {
             .await?
         };
 
+        Ok(PreparedTaskImage {
+            reference: container_image,
+            _image_operation: image_operation,
+        })
+    }
+
+    async fn create_task_with_image(
+        &self,
+        assignment: &TaskAssignment,
+        image: PreparedTaskImage,
+        progress: &RuntimeTaskProgress,
+    ) -> Result<()> {
+        let PreparedTaskImage {
+            reference,
+            _image_operation,
+        } = image;
+        info!(
+            task_id = %assignment.id,
+            image = %assignment.spec.image,
+            runtime = %self.kind,
+            "creating task container"
+        );
         self.check_job_authorization(assignment, true)?;
         let port_bindings = task_port_bindings(assignment);
         let exposed_ports = assignment
@@ -2802,7 +2847,7 @@ impl ContainerRuntime for DockerCompatibleRuntime {
             ..Default::default()
         };
         let body = ContainerCreateBody {
-            image: Some(container_image),
+            image: Some(reference),
             user: container.user.clone(),
             cmd: (!assignment.spec.command.is_empty()).then_some(assignment.spec.command.clone()),
             entrypoint: (!assignment.spec.entrypoint.is_empty())
@@ -4564,6 +4609,59 @@ mod tests {
         assert!(pulls[0].contains("%2Ff%2Fghcr.io%2Facme%2Fapi"));
         assert!(pulls[1].contains("fromImage=ghcr.io%2Facme%2Fapi%3A1.2"));
         assert!(!calls.iter().any(|call| call.contains("/tag?")));
+    }
+
+    #[tokio::test]
+    async fn dropping_task_image_preparation_closes_the_pull_stream_and_unlocks_images() {
+        let (stream_open, stream_closed) = tokio::sync::oneshot::channel::<()>();
+        let stream_open = Arc::new(Mutex::new(Some(stream_open)));
+        let app = Router::new().fallback(any(move |method: Method, uri: Uri| {
+            let stream_open = stream_open.lock().unwrap().take().unwrap();
+            async move {
+                assert_eq!(method, Method::POST);
+                assert!(uri.path().ends_with("/images/create"));
+                let progress = Bytes::from_static(
+                    b"{\"id\":\"layer\",\"progressDetail\":{\"current\":1,\"total\":2}}\n",
+                );
+                let stuck = futures_util::stream::once(async move {
+                    let result = std::future::pending::<Result<Bytes, Infallible>>().await;
+                    drop(stream_open);
+                    result
+                });
+                Body::from_stream(futures_util::stream::iter([Ok(progress)]).chain(stuck))
+            }
+        }));
+        let (runtime, server) = runtime_for_pull_api(app, DeploymentPolicy::default()).await;
+        let mut assignment = start_failure_assignment();
+        assignment.spec.pull_policy = PullPolicy::Always;
+        assignment.image_resolved = false;
+        let pulling = Arc::new(tokio::sync::Notify::new());
+        let reporter = RuntimeTaskProgress::new({
+            let pulling = Arc::clone(&pulling);
+            move |update| {
+                if update.current_bytes == Some(1) {
+                    pulling.notify_one();
+                }
+            }
+        });
+        let worker = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.prepare_task_image(&assignment, &reporter).await }
+        });
+        let deadline = Duration::from_secs(2);
+        tokio::time::timeout(deadline, pulling.notified())
+            .await
+            .unwrap();
+        worker.abort();
+        assert!(worker.await.is_err());
+        assert!(
+            tokio::time::timeout(deadline, stream_closed)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(runtime.image_operations.try_lock().is_ok());
+        server.abort();
     }
 
     #[tokio::test]
